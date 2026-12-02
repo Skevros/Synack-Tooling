@@ -1,7 +1,5 @@
-skevros@BainesLaptop:~/recon$ cat severity_recon.sh
+
 #!/usr/bin/env bash
-#
-# severity_recon.sh — severity-focused recon pipeline
 #
 set -uo pipefail
 export LC_ALL=C
@@ -44,9 +42,7 @@ deadline()   { echo $(( START_EPOCH + BUDGET )); }
 remaining()  { local r=$(( $(deadline) - $(date +%s) )); [ "$r" -lt 0 ] && r=0; echo "$r"; }
 budget_left(){ [ "$(remaining)" -gt 0 ]; }
 
-# ---------------------------------------------------------------------
-# Phase marker helpers
-# ---------------------------------------------------------------------
+
 if [ -t 1 ]; then
     C_RESET=$'\033[0m'
     C_PHASE=$'\033[1;36m'
@@ -62,9 +58,8 @@ info()   { printf '%s   %s%s\n' "$C_INFO" "$1" "$C_RESET"; }
 ok()     { printf '%s   [+] %s%s\n' "$C_OK" "$1" "$C_RESET"; }
 warn()   { printf '%s   [!] %s%s\n' "$C_WARN" "$1" "$C_RESET"; }
 
-# ---------------------------------------------------------------------
 # Paths
-# ---------------------------------------------------------------------
+
 export PATH="$HOME/go/bin:$HOME/.local/bin:/usr/local/bin:$PATH"
 SECLISTS="$HOME/SecLists"
 DIRLIST="$SECLISTS/Discovery/Web-Content/raft-medium-directories.txt"
@@ -81,9 +76,9 @@ exec > >(tee -a "$LOGFILE") 2>&1
 echo "[*] Severity recon v3.6: $TARGET   budget=${BUDGET}s   workdir=$WORKDIR"
 echo ""
 
-# ---------------------------------------------------------------------
+
 # Scope: layered load + rate/header/tag maps
-# ---------------------------------------------------------------------
+
 declare -a INC=() EXC=() SKIP=()
 declare -A _SC=()
 declare -A HOST_RATE=()
@@ -198,7 +193,7 @@ header_args() {
     done < <(headers_for_host "$h")
 }
 
-# ── JS ANALYSIS: strip comments + strings, dedupe, score ─────────────
+# JS ANALYSIS
 JS_STRIP_MODE="none"
 if command -v node >/dev/null 2>&1; then
     JS_STRIP_MODE="node"
@@ -263,11 +258,10 @@ strip_js() {
     ' "$f"
 }
 export -f strip_js
-# ── /JS ANALYSIS ──────────────────────────────────────────────────────
+# /JS ANALYSIS
 
-# ── SEVERITY: host scoring ────────────────────────────────────────────
+# SEVERITY: host scoring 
 # Matches keywords ANYWHERE in the host, not just as a leading label.
-# `admin.api.robinhood.com` scores the same as `admin.robinhood.com`.
 severity_score_host() {
     local h="${1,,}" score=0 tags
     case "$h" in
@@ -291,11 +285,9 @@ severity_score_host() {
 
     echo "$score"
 }
-# ── /SEVERITY ─────────────────────────────────────────────────────────
-
-# ---------------------------------------------------------------------
+# /SEVERITY
 # Scope validator
-# ---------------------------------------------------------------------
+
 validate_scope() {
     local file="${1:-$SCOPE_FILE}"
     local errors=0 warnings=0
@@ -391,9 +383,9 @@ esac
 
 echo ""
 
-# ---------------------------------------------------------------------
-# Phase 1 — hosts (bucketed by rate)
-# ---------------------------------------------------------------------
+
+# Phase 1 hosts
+
 phase "Phase 1" "Host discovery"
 subfinder -d "$TARGET" -silent -o "$WORKDIR/results/subs.subfinder.txt" 2>/dev/null || true
 chaos -d "$TARGET" -silent -o "$WORKDIR/results/subs.chaos.txt" 2>/dev/null || true
@@ -438,7 +430,7 @@ awk -F'\t' '{print $1}' "$WORKDIR/results/hosts_by_rate.txt" | uniq | while read
 done
 info "live (TCP-connected): $(wc -l < "$WORKDIR/results/live.txt")"
 
-# ── SEVERITY: host ranking ────────────────────────────────────────────
+# host ranking 
 phase "Phase 1b" "Host severity ranking"
 : > "$WORKDIR/results/hosts_ranked.tsv"
 while read -r h; do
@@ -449,8 +441,7 @@ done < "$WORKDIR/results/live.txt" | sort -rn > "$WORKDIR/results/hosts_ranked.t
 awk -F'\t' '$1 >= 3 {print $2}' "$WORKDIR/results/hosts_ranked.tsv" \
     > "$WORKDIR/results/priority_hosts.txt"
 
-# Floor: always carry at least 10 hosts into downstream phases so a
-# strict score gate doesn't discard the entire surface.
+# floor always carry at least 10 hosts into downstream phases so a strict score gate doesn't discard the entire surface.
 if [ "$(wc -l < "$WORKDIR/results/priority_hosts.txt")" -lt 10 ]; then
     head -10 "$WORKDIR/results/hosts_ranked.tsv" | cut -f2 \
         > "$WORKDIR/results/priority_hosts.txt"
@@ -461,11 +452,10 @@ echo "$TARGET" >> "$WORKDIR/results/priority_hosts.txt"
 sort -u "$WORKDIR/results/priority_hosts.txt" -o "$WORKDIR/results/priority_hosts.txt"
 
 info "priority hosts: $(wc -l < "$WORKDIR/results/priority_hosts.txt")"
-# ── /SEVERITY ─────────────────────────────────────────────────────────
 
-# ---------------------------------------------------------------------
-# Phase 2 — historical URLs (tiered)
-# ---------------------------------------------------------------------
+
+# Phase 2 historical URLs 
+
 phase "Phase 2" "Historical URLs"
 ( gau --threads 10 "$TARGET" 2>/dev/null; waybackurls "$TARGET" 2>/dev/null ) \
     | sort -u > "$WORKDIR/results/hist.raw.txt"
@@ -503,9 +493,9 @@ awk '{
     done > "$WORKDIR/results/hist.txt"
 info "historical (in-scope): $(wc -l < "$WORKDIR/results/hist.txt")"
 
-# ---------------------------------------------------------------------
-# Phase 3 — katana (gated on priority hosts)
-# ---------------------------------------------------------------------
+
+# Phase 3 katana
+
 phase "Phase 3" "Katana crawl"
 mapfile -t TARGET_HDRS < <(header_args "$TARGET")
 
@@ -533,9 +523,8 @@ awk '{
     done > "$WORKDIR/results/katana.txt"
 info "katana: $(wc -l < "$WORKDIR/results/katana.txt")"
 
-# ---------------------------------------------------------------------
-# Phase 4 — JS pipeline
-# ---------------------------------------------------------------------
+# Phase 4 JS pipeline
+
 phase "Phase 4" "JS pipeline"
 
 : "${JS_CAP:=500}"
@@ -612,7 +601,8 @@ fi
 
 info "JS: $(find "$WORKDIR/js" -name '*.js' -type f | wc -l) files, $(wc -l < "$WORKDIR/results/js_endpoints.tsv") endpoints"
 
-# ── SEVERITY: JS pattern analysis ─────────────────────────────────────
+# JS pattern analysis 
+
 phase "Phase 4b" "JS severity patterns (mode=$JS_STRIP_MODE)"
 if [ "$JS_STRIP_MODE" != "node" ]; then
     warn "node not found — stripper unavailable, JS severity will be noisy."
@@ -692,9 +682,9 @@ awk -F'\t' '$1 >= 5' "$WORKDIR/results/js_severity_ranked.tsv" \
 cp "$WORKDIR/results/js_severity_ranked.tsv" "$WORKDIR/results/js_severity.tsv"
 
 info "JS severity: raw=$(wc -l < "$WORKDIR/results/js_severity_raw.tsv") dedup=$(wc -l < "$WORKDIR/results/js_severity_dedup.tsv") high=$(wc -l < "$WORKDIR/results/js_severity_high.tsv")"
-# ── /SEVERITY ──────────────────────────────────────────────────────
 
-# ── jshound: Runtime API discovery for SPAs ───────────────────────────
+
+# jshound runtime API discovery for SPAs
 phase "Phase 4c" "jshound runtime API discovery"
 
 JSHOUND_BIN=""
@@ -763,11 +753,9 @@ if [ -n "$JSHOUND_BIN" ]; then
 else
     warn "jshound not found. Install with: cd ~/jshound && pip install -e ."
 fi
-# ── /jshound ──────────────────────────────────────────────────────────
 
-# ---------------------------------------------------------------------
-# Phase 5 — inventory (canonical 8-column layout, capped)
-# ---------------------------------------------------------------------
+# Phase 5 inventory 
+
 phase "Phase 5" "Inventory"
 {
     awk -F'\t' -v OFS='\t' '{
@@ -841,9 +829,9 @@ if [ -s "$WORKDIR/results/inv_urls.txt" ]; then
 fi
 info "live (HTTP status confirmed): $(wc -l < "$WORKDIR/results/url_status.tsv")"
 
-# ---------------------------------------------------------------------
-# Phase 5b — GraphQL introspection check
-# ---------------------------------------------------------------------
+
+# Phase 5b GraphQL introspection check
+
 if [ -s "$WORKDIR/results/url_status.tsv" ]; then
     phase "Phase 5b" "GraphQL introspection check"
     : > "$WORKDIR/results/critical_findings.txt"
@@ -891,7 +879,7 @@ if [ -s "$WORKDIR/results/url_status.tsv" ]; then
     mv "$WORKDIR/results/inventory.status.tsv" "$WORKDIR/results/inventory.tsv"
 fi
 
-# ── SSRF: OOB parameter probing ─────────────────────────────────────
+#  SSRF OOB parameter probing
 if [ -s "$WORKDIR/results/inventory.tsv" ]; then
     phase "Phase 5c" "SSRF OOB probing"
     : > "$WORKDIR/results/ssrf_candidates.txt"
@@ -918,9 +906,7 @@ if [ -s "$WORKDIR/results/inventory.tsv" ]; then
     fi
 fi
 
-# ---------------------------------------------------------------------
-# Phase 6 — Verify existing inventory URLs
-# ---------------------------------------------------------------------
+# Phase 6 Verify existing inventory URLs
 if command -v httpx >/dev/null 2>&1 && budget_left; then
     phase "Phase 6" "Verify inventory URLs (httpx)"
 
@@ -968,7 +954,7 @@ awk -F'\t' -v OFS='\t' '
     > "$WORKDIR/results/inventory.meta2.tsv"
 mv "$WORKDIR/results/inventory.meta2.tsv" "$WORKDIR/results/inventory.tsv"
 
-# ── SEVERITY: endpoint severity ranking (after ffuf) ──────────────────
+# endpoint severity ranking (after ffuf) 
 phase "Phase 6b" "Severity prioritization"
 awk -F'\t' '{
     hp = $1 $2
@@ -1011,11 +997,10 @@ awk -F'\t' '{
 head -20 "$WORKDIR/exports/severity_ranked.tsv" | cut -f2- \
     > "$WORKDIR/exports/priority_test_targets.tsv"
 info "severity ranked: $(wc -l < "$WORKDIR/exports/severity_ranked.tsv"), top 20 exported"
-# ── /SEVERITY ─────────────────────────────────────────────────────────
 
-# ---------------------------------------------------------------------
-# Phase 7 — secrets
-# ---------------------------------------------------------------------
+
+# Phase 7 secrets
+
 if command -v trufflehog >/dev/null 2>&1 && budget_left && [ "$(find "$WORKDIR/js" -name '*.js' | wc -l)" -gt 0 ]; then
     phase "Phase 7" "Secrets scan (trufflehog)"
     timeout 180 trufflehog filesystem "$WORKDIR/js/" --json --no-update \
@@ -1027,9 +1012,9 @@ grep -oE '\?[^ ]+' "$WORKDIR/results/hist.txt" 2>/dev/null \
 cat "$WORKDIR/results/js_params.txt" "$WORKDIR/results/params_hist.txt" 2>/dev/null \
     | sort -u > "$WORKDIR/results/params.txt"
 
-# ---------------------------------------------------------------------
+
 # Exports
-# ---------------------------------------------------------------------
+
 INV="$WORKDIR/results/inventory.tsv"
 
 awk -F'\t' '{print $1 $2}' "$INV" | sort -u > "$WORKDIR/exports/urls.txt"
@@ -1096,9 +1081,9 @@ awk -F'\t' '$1 >= 5 && $5 == "200" && $3 ~ /(\/admin|\/api|\/upload|\/execute|\/
     "$WORKDIR/exports/severity_ranked.tsv" \
     > "$WORKDIR/exports/quick_wins.tsv"
 
-# ---------------------------------------------------------------------
+
 # Summary
-# ---------------------------------------------------------------------
+
 ELAPSED=$(( $(date +%s) - START_EPOCH ))
 cat <<EOF
 
@@ -1148,4 +1133,3 @@ $C_PHASE============================================$C_RESET
     6. api.txt / auth.txt                 — authorization boundary checks
 $C_PHASE============================================$C_RESET
 EOF
-skevros@BainesLaptop:~/recon$
