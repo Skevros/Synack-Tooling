@@ -1,9 +1,8 @@
 
 #!/bin/bash
-#
+
 set -o pipefail
 
-# count_lines: safe line counter that doesn't blow up on missing/empty files
 count_lines() {
     if [ -f "$1" ] && [ -s "$1" ]; then
         wc -l < "$1"
