@@ -1,22 +1,22 @@
 #!/bin/bash
-# =====================================================================
-#  JS Recon & Testing Pipeline — v4 
-# =====================================================================
+
 TARGET="$1"
 RATE_LIMIT="2"
 WORKDIR="recon_${TARGET}_$(date +%Y%m%d_%H%M%S)"
 THREADS=20
 CONCURRENT=10
 
-# --- Paths -----------------------------------------------------------
+# Paths
+
 export PATH="$HOME/go/bin:$HOME/.local/bin:/usr/local/bin:$PATH"
 LINKFINDER="$HOME/LinkFinder/linkfinder.py"
 KITERUNNER_DICT="$HOME/wordlists/kiterunner/routes-large.kite"
 SECLISTS="$HOME/SecLists"
 RESOLVERS="$HOME/resolvers.txt"
-BB_HEADER="X-Bug-Bounty: hackerone-skevros"
+BB_HEADER="X-Bug-Bounty: hackerone-username"
 
-# --- Setup -----------------------------------------------------------
+# Setup
+
 mkdir -p "$WORKDIR"/{js_files,results,logs,screenshots}
 LOGFILE="$WORKDIR/logs/pipeline.log"
 exec > >(tee -a "$LOGFILE") 2>&1
@@ -26,7 +26,8 @@ if [ ! -f "$RESOLVERS" ]; then
     curl -sL https://raw.githubusercontent.com/trickest/resolvers/main/resolvers.txt -o "$RESOLVERS"
 fi
 
-# --- Tool checks (split required / optional) -------------------------
+# Tool checks 
+
 echo "[*] Checking tools..."
 REQUIRED="curl jq httpx python3 gau katana waybackurls subfinder"
 OPTIONAL="trufflehog gowitness arjun ffuf kr js-beautify getjs naabu puredns"
@@ -37,13 +38,15 @@ for tool in $OPTIONAL; do
     command -v "$tool" >/dev/null 2>&1 || echo "[!] Optional missing: $tool (phase will be skipped)"
 done
 
-# ---------- Phase 0: Baseline (with bug bounty header) ---------------
+# Phase 0 Baseline 
+
 echo "[Phase 0] Baseline"
 curl -s -o /dev/null -w "%{http_code} %{time_total}s\n" -H "$BB_HEADER" "https://$TARGET/api/health" || true
 curl -s -o /dev/null -w "%{http_code} %{time_total}s\n" -H "$BB_HEADER" "https://$TARGET/api/health" || true
 curl -s -o /dev/null -w "%{http_code} %{time_total}s\n" -H "$BB_HEADER" "https://$TARGET/api/health" || true
 
-# ---------- Phase 1: Asset Discovery ---------------------------------
+# Phase 1 Asset Discovery
+
 echo "[Phase 1] Subdomain & port enumeration"
 subfinder -d "$TARGET" -o "$WORKDIR/results/subdomains.txt" -silent
 if [ ! -s "$WORKDIR/results/subdomains.txt" ]; then
@@ -74,7 +77,8 @@ if command -v gowitness &>/dev/null; then
     echo "[*] Screenshots saved"
 fi
 
-# ---------- Phase 2: JS Discovery ------------------------------------
+# Phase 2 JS Discovery
+
 echo "[Phase 2] JS & historical URL collection"
 gau "$TARGET" > "$WORKDIR/results/gau_urls.txt"
 waybackurls "$TARGET" >> "$WORKDIR/results/gau_urls.txt"
@@ -92,6 +96,7 @@ sort -u "$WORKDIR/results/js_urls_historical.txt" -o "$WORKDIR/results/js_urls_a
 echo "   total JS URLs: $(wc -l < "$WORKDIR/results/js_urls_all.txt")"
 
 # Download with concurrency limit
+
 MAX_JOBS=20
 while read -r url; do
     hash=$(echo -n "$url" | md5sum | cut -d' ' -f1)
@@ -113,7 +118,8 @@ if command -v js-beautify &>/dev/null; then
     echo "   beautified: $(find "$WORKDIR/js_files" -name "*_beautified.js" | wc -l)"
 fi
 
-# TruffleHog (optional)
+# TruffleHog 
+
 if command -v trufflehog &>/dev/null; then
     trufflehog filesystem "$WORKDIR/js_files/" --json > "$WORKDIR/results/trufflehog.json"
     echo "   TruffleHog candidates: $(wc -l < "$WORKDIR/results/trufflehog.json")"
@@ -123,10 +129,11 @@ if [ -f "$HOME/DumpsterDiver/DumpsterDiver.py" ]; then
     echo "   DumpsterDiver run"
 fi
 
-# ---------- Phase 3: Endpoint Extraction -----------------------------
+# Phase 3 Endpoint Extraction 
 echo "[Phase 3] Endpoint extraction"
 
-# JSluice (fixed output)
+# JSluice 
+
 find "$WORKDIR/js_files/" -name "*_beautified.js" -type f | while read -r f; do
     jsluice urls -f "$f" 2>/dev/null | jq -r '.url // empty' >> "$WORKDIR/results/endpoints_jsluice.txt"
 done
@@ -134,22 +141,26 @@ sort -u "$WORKDIR/results/endpoints_jsluice.txt" -o "$WORKDIR/results/endpoints_
 echo "   JSluice: $(wc -l < "$WORKDIR/results/endpoints_jsluice.txt")"
 
 # LinkFinder
+
 find "$WORKDIR/js_files/" -name "*_beautified.js" | while read -r f; do
     python3 "$LINKFINDER" -i "file://$f" -o cli >> "$WORKDIR/results/endpoints_linkfinder.txt" 2>/dev/null
 done
 sort -u "$WORKDIR/results/endpoints_linkfinder.txt" -o "$WORKDIR/results/endpoints_linkfinder.txt"
 echo "   LinkFinder: $(wc -l < "$WORKDIR/results/endpoints_linkfinder.txt")"
 
-# GAU endpoints (sed -E fix)
+# GAU endpoints 
+
 grep -Eo 'https?://[^/]+(/[a-zA-Z0-9._~:/?%&=+#-]*)' "$WORKDIR/results/gau_urls.txt" | sed -E 's|https?://[^/]*||g' | sort -u > "$WORKDIR/results/endpoints_gau.txt"
 echo "   GAU endpoints: $(wc -l < "$WORKDIR/results/endpoints_gau.txt")"
 
 # Merge
+
 cat "$WORKDIR/results/endpoints_jsluice.txt" "$WORKDIR/results/endpoints_linkfinder.txt" "$WORKDIR/results/endpoints_gau.txt" | \
     sort -u | grep -v "^#" | grep -v "^//" | grep -E "^/[a-zA-Z0-9/_\-\.]+" > "$WORKDIR/results/endpoints_merged.txt"
 echo "   merged: $(wc -l < "$WORKDIR/results/endpoints_merged.txt")"
 
-# Kiterunner (kr, optional)
+# Kiterunner
+
 if command -v kr &>/dev/null && [ -f "$KITERUNNER_DICT" ]; then
     while read -r host; do
         kr scan "$host" -w "$KITERUNNER_DICT" -x 10 -H "$BB_HEADER" --output "$WORKDIR/results/kr_${host//[:\/]/_}.txt" 2>/dev/null
@@ -159,7 +170,8 @@ if command -v kr &>/dev/null && [ -f "$KITERUNNER_DICT" ]; then
     echo "   after Kiterunner: $(wc -l < "$WORKDIR/results/endpoints_merged.txt")"
 fi
 
-# httpx validation (with -sc, bracket-fixed 403 detection)
+# httpx validation
+
 echo "[*] httpx validation"
 while read -r host; do
     sed "s|^|$host|" "$WORKDIR/results/endpoints_merged.txt"
@@ -167,11 +179,13 @@ done < "$WORKDIR/results/live_webservers.txt" | \
     httpx -silent -mc 200,201,301,302,401,403 -sc -timeout 8 -rate-limit "$RATE_LIMIT" -H "$BB_HEADER" -o "$WORKDIR/results/live_endpoints.txt"
 echo "   validated: $(wc -l < "$WORKDIR/results/live_endpoints.txt")"
 
-# Extract 403 endpoints correctly (bracket format)
+# Extract 403 endpoints 
+
 grep '\[403\]' "$WORKDIR/results/live_endpoints.txt" | awk '{print $1}' > "$WORKDIR/results/endpoints_403.txt"
 echo "   403 endpoints: $(wc -l < "$WORKDIR/results/endpoints_403.txt")"
 
-# bypass-403 & nomore403 (loop fixed for nomore403)
+# bypass-403 & nomore403 
+
 if command -v bypass-403 &>/dev/null && [ -s "$WORKDIR/results/endpoints_403.txt" ]; then
     while read -r url; do
         bypass-403 -u "$url" >> "$WORKDIR/results/bypass_403_results.txt" 2>/dev/null
@@ -185,7 +199,8 @@ if command -v nomore403 &>/dev/null && [ -s "$WORKDIR/results/endpoints_403.txt"
     echo "[*] nomore403 completed"
 fi
 
-# ffuf on interesting subs (with BB header)
+# ffuf on interesting subs 
+
 if command -v ffuf &>/dev/null; then
     grep -iE 'admin|api|internal|dev|staging' "$WORKDIR/results/live_webservers.txt" | while read -r host; do
         ffuf -u "$host/FUZZ" -w "$SECLISTS/Discovery/Web-Content/raft-large-directories.txt" \
@@ -196,7 +211,8 @@ if command -v ffuf &>/dev/null; then
     echo "[*] ffuf completed"
 fi
 
-# ---------- Phase 4: Parameter Extraction ----------------------------
+# Phase 4 Parameter Extraction 
+
 echo "[Phase 4] Parameter extraction"
 for file in "$WORKDIR/js_files/"*_beautified.js; do
     grep -oE '\?[a-zA-Z_][a-zA-Z0-9_]*=' "$file" | cut -d'=' -f1 | cut -d'?' -f2 >> "$WORKDIR/results/js_params_query.txt"
@@ -206,7 +222,8 @@ done
 cat "$WORKDIR/results/js_params_*.txt" | sort -u > "$WORKDIR/results/js_parameters_all.txt"
 echo "   static params: $(wc -l < "$WORKDIR/results/js_parameters_all.txt")"
 
-# Arjun on API endpoints (optional, with header)
+# Arjun on API endpoints
+
 if command -v arjun &>/dev/null; then
     awk '{print $1}' "$WORKDIR/results/live_endpoints.txt" | grep -E '/api/|/v[0-9]/' | head -20 > "$WORKDIR/results/arjun_targets.txt"
     while read -r url; do
@@ -216,7 +233,8 @@ if command -v arjun &>/dev/null; then
     done < "$WORKDIR/results/arjun_targets.txt"
 fi
 
-# ---------- Phase 5: Request Generation ------------------------------
+# Phase 5 Request Generation
+
 # echo "[Phase 5] Burp payload generation"
 #awk '{print $1}' "$WORKDIR/results/live_endpoints.txt" | sed -E 's|https?://[^/]*||g' | sort -u > "$WORKDIR/results/live_paths.txt"
 
@@ -230,7 +248,8 @@ fi
 #            f.write(f'GET {e}?{p}=FUZZ HTTP/1.1\\nHost: $TARGET\\n$BB_HEADER\\nAuthorization: Bearer REPLACE_TOKEN\\n\\n')
 #"
 
-# ---------- Phase 6: Mutation Pack -----------------------------------
+# Phase 6 Mutation 
+
 #echo "[Phase 6] Mutation pack"
 #python3 -c "
 #import json
@@ -258,7 +277,8 @@ fi
 #            f.write(f'GET {e}?{m[\"param\"]}={m[\"payload\"]} HTTP/1.1\\nHost: $TARGET\\n$BB_HEADER\\nX-Mutation-Type: {m[\"type\"]}\\n\\n')
 #"
 
-# ---------- Phase 7: Semantic Analysis (API patterns) ---------------
+# Phase 7 Semantic Analysis
+
 echo "[Phase 7] Semantic analysis"
 python3 -c "
 import glob, re, json
@@ -273,7 +293,7 @@ json.dump({k: list(set(v)) for k,v in patterns.items()}, open('$WORKDIR/results/
 print('[*] API patterns saved')
 "
 
-# --- Manual hints (no nuclei) -----------------------------------------
+#  Manual hints 
 echo ""
 echo "[*] Pipeline completed at $(date)"
 echo "    All output in: $WORKDIR/"
