@@ -1,0 +1,8 @@
+# never commit real sessions/tokens or run outputs
+identities.json
+identities.*.json
+!identities.example.json
+authz_out/
+*_out/
+__pycache__/
+*.pyc
