@@ -1,0 +1,20 @@
+[
+  {
+    "name": "accountA",
+    "baseline": true,
+    "headers": {
+      "Cookie": "session=PASTE_ACCOUNT_A_SESSION_HERE",
+      "Authorization": "Bearer PASTE_A_TOKEN_IF_USED"
+    }
+  },
+  {
+    "name": "accountB",
+    "headers": {
+      "Cookie": "session=PASTE_ACCOUNT_B_SESSION_HERE"
+    }
+  },
+  {
+    "name": "unauth",
+    "headers": {}
+  }
+]
