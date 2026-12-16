@@ -2,8 +2,14 @@
 
 Turns a recon endpoint map + two accounts into a prioritized access-control
 report. This is the depth engine: run it on a **shortlist** of interesting
-endpoints (the `interesting_api.txt` / `burp_endpoints.txt` output from
-`full.sh`), not a 10k-URL dump.
+endpoints, not a 10k-URL dump. The canonical feed is
+`exports/authz_endpoints.txt` from `severity_recon.sh` (object-bearing +
+authenticated-crawl endpoints, pre-filtered); `interesting_api.txt` /
+`burp_endpoints.txt` from `full.sh` also work.
+
+Tip: run `severity_recon.sh` with `AUTH_HEADER="Cookie: ..."` set to the
+baseline account, so `authz_endpoints.txt` includes the logged-in surface —
+that's exactly what this harness needs to compare across identities.
 
 Authorized testing only. Point it at scope you are permitted to test.
 
@@ -23,7 +29,7 @@ cp identities.example.json identities.json   # gitignored
 
 ```bash
 python3 authz-matrix.py \
-  -e ../recon_TARGET_.../exports/interesting_api.txt \
+  -e ../recon_TARGET_.../exports/authz_endpoints.txt \
   -i identities.json \
   -b https://api.target.com \
   --rate 5 --concurrency 4 \

@@ -46,8 +46,17 @@ fi
 
 [ -n "$TARGET" ] || { echo "Usage: $0 TARGET [--scope FILE] ..." >&2; exit 1; }
 
+# SCOPE_MODE: "domain" (subdomain enum) or "cidr" (IPv4 / IPv4-CIDR -> port scan).
+# A huge share of Synack scope is an IP range or single host, not a wildcard.
+SCOPE_MODE="domain"
 if [ "$CHECK_SCOPE" = "0" ]; then
-    [[ "$TARGET" =~ ^[A-Za-z0-9]([A-Za-z0-9.-]*[A-Za-z0-9])?$ ]] || { echo "[!] unsafe TARGET" >&2; exit 1; }
+    if [[ "$TARGET" =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}(/[0-9]{1,2})?$ ]]; then
+        SCOPE_MODE="cidr"
+    elif [[ "$TARGET" =~ ^[A-Za-z0-9]([A-Za-z0-9.-]*[A-Za-z0-9])?$ ]]; then
+        SCOPE_MODE="domain"
+    else
+        echo "[!] unsafe TARGET (expected hostname, IPv4, or IPv4/CIDR)" >&2; exit 1
+    fi
 fi
 
 START_EPOCH=$(date +%s)
@@ -78,7 +87,7 @@ warn()   { printf '%s   [!] %s%s\n' "$C_WARN" "$1" "$C_RESET"; }
 # optional ones so a degraded run is a known state, not a surprise.
 # ---------------------------------------------------------------------
 REQUIRED_TOOLS="subfinder httpx jq curl awk sort"
-OPTIONAL_TOOLS="chaos katana jsluice trufflehog node jshound amass"
+OPTIONAL_TOOLS="chaos katana jsluice trufflehog node jshound amass naabu"
 
 if [ "$CHECK_SCOPE" = "0" ]; then
     for t in $REQUIRED_TOOLS; do
@@ -106,7 +115,8 @@ BB_HEADER_ARGS=()
 
 BB_UA="Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0 Safari/537.36"
 
-WORKDIR="recon_${TARGET}_$(date +%Y%m%d_%H%M%S)"
+_safe_target="${TARGET//\//_}"   # a CIDR's '/' would break the dir name
+WORKDIR="recon_${_safe_target}_$(date +%Y%m%d_%H%M%S)"
 mkdir -p "$WORKDIR"/{js,results,logs,exports}
 LOGFILE="$WORKDIR/logs/run.log"
 exec > >(tee -a "$LOGFILE") 2>&1
@@ -146,12 +156,18 @@ _osint_use()       { [ -n "${OSINT_OK[$1]:-}" ]; }
 #   * amass passive hits many non-allowlisted sources     -> disabled
 #   * gau restricted to allowlisted providers (wayback,otx)
 #   * subfinder keyless sources mostly unreachable         -> warn
-#   * LaunchPoint egress preflight via ifconfig.co (allowlisted)
 #   * OOB collaborator host must be on the allowlist        -> fail closed
 #
+# This profile is the VDI *network shaping*. The egress check is OPT-IN via
+# LP_EGRESS and is only for the other model — running your own tools over the
+# LaunchPoint VPN, where a tunnel drop/leak matters. Inside a real VDI, leave
+# LP_EGRESS unset: egress is already forced through one exit, so the exit IP
+# is only recorded, never enforced.
+#
 # Toggle:   ./severity_recon.sh TARGET --profile vdi
-# Env knobs: LP_EGRESS=<ip-substring>   (fail closed if egress != this)
-#            ALLOW_UNVERIFIED_EGRESS=1  (continue if ifconfig.* unreachable)
+# Env knobs: LP_EGRESS=<ip-substring>   (VPN model only: verify the LaunchPoint
+#            exit and fail closed on a leak/drop. Unset = no enforcement,
+#            which is correct inside the VDI.)
 #            VDI_ALLOWLIST_FILE=<path>  (default: alongside this script)
 # ---------------------------------------------------------------------
 VDI=0
@@ -183,24 +199,32 @@ vdi_egress_preflight() {
     local ip
     ip=$(curl -s --connect-timeout 6 --max-time 10 https://ifconfig.co 2>/dev/null | tr -d '[:space:]')
     [ -z "$ip" ] && ip=$(curl -s --connect-timeout 6 --max-time 10 https://ifconfig.io 2>/dev/null | tr -d '[:space:]')
-    if [ -z "$ip" ]; then
-        warn "egress preflight: could not reach ifconfig.co/ifconfig.io — are you on the LaunchPoint tunnel?"
-        if [ "${ALLOW_UNVERIFIED_EGRESS:-0}" != "1" ]; then
-            echo "[!] VDI profile: refusing to run without a verified egress IP (set ALLOW_UNVERIFIED_EGRESS=1 to override)." >&2
-            exit 1
+
+    # LP_EGRESS is the gate. Inside a real VDI, egress is platform-forced
+    # through one exit that cannot change, so the check is redundant: unset
+    # LP_EGRESS and we only RECORD the exit IP (handy for your report), never
+    # abort. Set LP_EGRESS only when running your own tools over the
+    # LaunchPoint *VPN*, where a drop/leak can silently send traffic from your
+    # real IP — then we fail closed.
+    if [ -z "${LP_EGRESS:-}" ]; then
+        if [ -n "$ip" ]; then
+            info "egress IP (via ifconfig.co): $ip  (no LP_EGRESS set — recording only, not enforced)"
+        else
+            info "egress IP check skipped (ifconfig.* not reachable) — expected inside the VDI"
         fi
         return 0
     fi
-    info "egress IP (via ifconfig.co): $ip"
-    if [ -n "${LP_EGRESS:-}" ]; then
-        if [[ "$ip" == *"$LP_EGRESS"* ]]; then
-            ok "egress matches LP_EGRESS=$LP_EGRESS"
-        else
-            echo "[!] VDI profile: egress IP $ip does not match LP_EGRESS=$LP_EGRESS — aborting (not on LaunchPoint?)." >&2
-            exit 1
-        fi
+
+    # VPN model: enforce.
+    if [ -z "$ip" ]; then
+        echo "[!] VDI profile: LP_EGRESS set but ifconfig.co/ifconfig.io unreachable — not on the LaunchPoint tunnel? Aborting." >&2
+        exit 1
+    fi
+    if [[ "$ip" == *"$LP_EGRESS"* ]]; then
+        ok "egress IP $ip matches LP_EGRESS=$LP_EGRESS"
     else
-        warn "LP_EGRESS not set — printing egress IP only. Set LP_EGRESS=<ip-substring> to fail closed on a wrong tunnel."
+        echo "[!] VDI profile: egress IP $ip does not match LP_EGRESS=$LP_EGRESS — aborting (tunnel leak/drop?)." >&2
+        exit 1
     fi
 }
 
@@ -336,7 +360,12 @@ _decide() {
     fi
     echo "${_SC[$h]}"
 }
-_in_scope() { [ "$(_decide "$1")" = include ]; }
+_in_scope() {
+    # honor explicit excludes always; in CIDR mode everything else is in-range
+    [ "$(_decide "$1")" = exclude ] && return 1
+    [ "$SCOPE_MODE" = "cidr" ] && return 0
+    [ "$(_decide "$1")" = include ]
+}
 
 _lookup_map() {
     local host="$1"; shift
@@ -578,36 +607,53 @@ echo ""
 # Phase 1 — hosts (bucketed by rate)
 # ---------------------------------------------------------------------
 phase "Phase 1" "Host discovery"
-subfinder -d "$TARGET" -silent -o "$WORKDIR/results/subs.subfinder.txt" 2>/dev/null || true
+: > "$WORKDIR/results/services_nonweb.txt"
 
-if _osint_use chaos && command -v chaos >/dev/null 2>&1; then
-    chaos -d "$TARGET" -silent -o "$WORKDIR/results/subs.chaos.txt" 2>/dev/null || true
+if [ "$SCOPE_MODE" = "cidr" ]; then
+    # ---- IP / CIDR scope: port scan, no subdomain enum ----
+    command -v naabu >/dev/null 2>&1 || { warn "naabu required for IP/CIDR scope but not found — aborting."; exit 1; }
+    NAABU_PORTS="${NAABU_PORTS:-80,443,8080,8443,8000,8888,3000,5000,9000,9090,9443,22,3389,3306,5432,6379,27017,9200,2375,5900,2379}"
+    info "IP/CIDR scope mode — port scan with naabu (no subdomain enum); ports=$NAABU_PORTS"
+    naabu -host "$TARGET" -p "$NAABU_PORTS" -silent -rate "${NAABU_RATE:-500}" \
+        -o "$WORKDIR/results/naabu.txt" 2>/dev/null || true
+    sort -u "$WORKDIR/results/naabu.txt" -o "$WORKDIR/results/naabu.txt" 2>/dev/null || true
+    info "open host:port pairs: $(wc -l < "$WORKDIR/results/naabu.txt")"
+    [ -s "$WORKDIR/results/naabu.txt" ] || { warn "no open ports in range. Aborting."; exit 1; }
+    # httpx confirms which of those speak HTTP(S); the rest are candidate non-web services
+    cp "$WORKDIR/results/naabu.txt" "$WORKDIR/results/subs.txt"
+else
+    # ---- domain scope: subdomain enum ----
+    subfinder -d "$TARGET" -silent -o "$WORKDIR/results/subs.subfinder.txt" 2>/dev/null || true
+
+    if _osint_use chaos && command -v chaos >/dev/null 2>&1; then
+        chaos -d "$TARGET" -silent -o "$WORKDIR/results/subs.chaos.txt" 2>/dev/null || true
+    fi
+
+    cat "$WORKDIR/results/subs.subfinder.txt" "$WORKDIR/results/subs.chaos.txt" 2>/dev/null | \
+        sort -u > "$WORKDIR/results/subs.raw.txt"
+
+    if [ ! -s "$WORKDIR/results/subs.raw.txt" ] && _osint_use crtsh; then
+        curl -s --connect-timeout 5 "https://crt.sh/?q=%25.$TARGET&output=json" \
+        | jq -r '.[].name_value' 2>/dev/null | sed 's/\*\.//g' > "$WORKDIR/results/subs.raw.txt"
+    elif [ "$VDI" != "1" ] && [ ! -s "$WORKDIR/results/subs.raw.txt" ] && command -v amass >/dev/null 2>&1; then
+        info "crt.sh disabled/unreachable — falling back to amass passive enum"
+        amass enum -passive -d "$TARGET" -o "$WORKDIR/results/subs.amass.txt" 2>/dev/null || true
+        cat "$WORKDIR/results/subs.amass.txt" 2>/dev/null >> "$WORKDIR/results/subs.raw.txt"
+    fi
+
+    echo "$TARGET" >> "$WORKDIR/results/subs.raw.txt"
+    sort -u "$WORKDIR/results/subs.raw.txt" -o "$WORKDIR/results/subs.raw.txt"
+
+    awk '!seen[$0]++' "$WORKDIR/results/subs.raw.txt" \
+        | while read -r h; do
+            if _in_scope "$h"; then
+                echo "$h"
+            fi
+        done > "$WORKDIR/results/subs.txt"
+    info "subs: $(wc -l < "$WORKDIR/results/subs.raw.txt") raw -> $(wc -l < "$WORKDIR/results/subs.txt") in-scope"
 fi
 
-cat "$WORKDIR/results/subs.subfinder.txt" "$WORKDIR/results/subs.chaos.txt" 2>/dev/null | \
-    sort -u > "$WORKDIR/results/subs.raw.txt"
-
-if [ ! -s "$WORKDIR/results/subs.raw.txt" ] && _osint_use crtsh; then
-    curl -s --connect-timeout 5 "https://crt.sh/?q=%25.$TARGET&output=json" \
-    | jq -r '.[].name_value' 2>/dev/null | sed 's/\*\.//g' > "$WORKDIR/results/subs.raw.txt"
-elif [ "$VDI" != "1" ] && [ ! -s "$WORKDIR/results/subs.raw.txt" ] && command -v amass >/dev/null 2>&1; then
-    info "crt.sh disabled/unreachable — falling back to amass passive enum"
-    amass enum -passive -d "$TARGET" -o "$WORKDIR/results/subs.amass.txt" 2>/dev/null || true
-    cat "$WORKDIR/results/subs.amass.txt" 2>/dev/null >> "$WORKDIR/results/subs.raw.txt"
-fi
-
-echo "$TARGET" >> "$WORKDIR/results/subs.raw.txt"
-sort -u "$WORKDIR/results/subs.raw.txt" -o "$WORKDIR/results/subs.raw.txt"
-
-awk '!seen[$0]++' "$WORKDIR/results/subs.raw.txt" \
-    | while read -r h; do
-        if _in_scope "$h"; then
-            echo "$h"
-        fi
-    done > "$WORKDIR/results/subs.txt"
-info "subs: $(wc -l < "$WORKDIR/results/subs.raw.txt") raw -> $(wc -l < "$WORKDIR/results/subs.txt") in-scope"
-
-[ -s "$WORKDIR/results/subs.txt" ] || { warn "no in-scope subdomains. Aborting."; exit 1; }
+[ -s "$WORKDIR/results/subs.txt" ] || { warn "no in-scope hosts. Aborting."; exit 1; }
 
 : > "$WORKDIR/results/hosts_by_rate.txt"
 while read -r h; do
@@ -629,6 +675,16 @@ awk -F'\t' '{print $1}' "$WORKDIR/results/hosts_by_rate.txt" | uniq | while read
 done
 info "live (TCP-connected): $(wc -l < "$WORKDIR/results/live.txt")"
 
+# CIDR mode: open ports that httpx did NOT confirm as HTTP are candidate
+# non-web services (SSH/RDP/DB/etc) — surface them for manual review.
+if [ "$SCOPE_MODE" = "cidr" ] && [ -s "$WORKDIR/results/naabu.txt" ]; then
+    comm -23 \
+        <(sort -u "$WORKDIR/results/naabu.txt") \
+        <(sed -E 's#^https?://##; s#/.*##' "$WORKDIR/results/live.txt" | sort -u) \
+        > "$WORKDIR/results/services_nonweb.txt" 2>/dev/null || true
+    info "non-web services (manual review): $(wc -l < "$WORKDIR/results/services_nonweb.txt")"
+fi
+
 # ── SEVERITY: host ranking ────────────────────────────────────────────
 phase "Phase 1b" "Host severity ranking"
 : > "$WORKDIR/results/hosts_ranked.tsv"
@@ -645,22 +701,53 @@ if [ "$(wc -l < "$WORKDIR/results/priority_hosts.txt")" -lt 10 ]; then
         > "$WORKDIR/results/priority_hosts.txt"
 fi
 
-echo "$TARGET" >> "$WORKDIR/results/priority_hosts.txt"
+# domain mode: seed with the apex; CIDR mode: never (a CIDR string isn't a host)
+[ "$SCOPE_MODE" = "domain" ] && echo "$TARGET" >> "$WORKDIR/results/priority_hosts.txt"
 sort -u "$WORKDIR/results/priority_hosts.txt" -o "$WORKDIR/results/priority_hosts.txt"
 
 info "priority hosts: $(wc -l < "$WORKDIR/results/priority_hosts.txt")"
 # ── /SEVERITY ─────────────────────────────────────────────────────────
 
 # ---------------------------------------------------------------------
+# Phase 1c — stack fingerprint (recon INPUT, not findings)
+#   Feeds affordance mapping and manual Burp prioritization. Not a vuln
+#   scan — no CVE templates. Just "what is each origin running".
+# ---------------------------------------------------------------------
+phase "Phase 1c" "Stack fingerprint (httpx -td)"
+: > "$WORKDIR/results/fingerprints.tsv"
+if [ -s "$WORKDIR/results/live.txt" ]; then
+    FP_CAP="${FP_CAP:-500}"
+    head -"$FP_CAP" "$WORKDIR/results/live.txt" > "$WORKDIR/results/_fp_in.txt"
+    mapfile -t HDRS < <(header_args "$TARGET")
+    httpx -l "$WORKDIR/results/_fp_in.txt" -silent -json -td \
+        -timeout 8 -retries 1 -threads 80 -rate-limit "$DEFAULT_RATE" \
+        -tls-impersonate chrome \
+        "${HDRS[@]}" "${BB_HEADER_ARGS[@]}" \
+        > "$WORKDIR/results/fingerprints.jsonl" 2>/dev/null || true
+    jq -r 'select(.url) | [ .url, (.status_code//"?"|tostring),
+            ((.tech//[])|join("|")), (.webserver//"-"),
+            ((.title//"-")|gsub("[\t\n]";" ")) ] | @tsv' \
+        "$WORKDIR/results/fingerprints.jsonl" 2>/dev/null \
+        > "$WORKDIR/results/fingerprints.tsv" || true
+    info "fingerprinted: $(wc -l < "$WORKDIR/results/fingerprints.tsv") hosts (url<TAB>status<TAB>tech<TAB>server<TAB>title)"
+else
+    info "no live hosts to fingerprint"
+fi
+
+# ---------------------------------------------------------------------
 # Phase 2 — historical URLs (tiered, OSINT-gated)
 # ---------------------------------------------------------------------
 phase "Phase 2" "Historical URLs"
 : > "$WORKDIR/results/hist.raw.txt"
-if _osint_use gau && command -v gau >/dev/null 2>&1; then
-    gau --threads 10 "${GAU_PROVIDER_ARGS[@]}" "$TARGET" 2>/dev/null >> "$WORKDIR/results/hist.raw.txt" || true
-fi
-if _osint_use wayback && command -v waybackurls >/dev/null 2>&1; then
-    waybackurls "$TARGET" 2>/dev/null >> "$WORKDIR/results/hist.raw.txt" || true
+if [ "$SCOPE_MODE" != "domain" ]; then
+    info "IP/CIDR scope — skipping historical-URL OSINT (gau/wayback need a domain)"
+else
+    if _osint_use gau && command -v gau >/dev/null 2>&1; then
+        gau --threads 10 "${GAU_PROVIDER_ARGS[@]}" "$TARGET" 2>/dev/null >> "$WORKDIR/results/hist.raw.txt" || true
+    fi
+    if _osint_use wayback && command -v waybackurls >/dev/null 2>&1; then
+        waybackurls "$TARGET" 2>/dev/null >> "$WORKDIR/results/hist.raw.txt" || true
+    fi
 fi
 if [ ! -s "$WORKDIR/results/hist.raw.txt" ]; then
     info "no historical-URL sources enabled/reachable — Phase 2 will be empty (Phase 3 katana crawl still runs)"
@@ -729,6 +816,48 @@ awk '{
         fi
     done > "$WORKDIR/results/katana.txt"
 info "katana: $(wc -l < "$WORKDIR/results/katana.txt")"
+
+# ---------------------------------------------------------------------
+# Phase 3b — authenticated crawl (optional)
+#   The unauth crawl above only sees the logged-OUT app. Synack bugs
+#   (IDOR/BOLA/logic) live behind auth, and depth/authz-matrix.py needs
+#   the logged-IN surface to test against. Supply a baseline session via
+#   AUTH_HEADER and this maps it and merges it into the inventory.
+#     export AUTH_HEADER="Cookie: session=..."       # or
+#     export AUTH_HEADER="Authorization: Bearer ..."
+#   The token is never logged (only the header NAME is printed).
+# ---------------------------------------------------------------------
+phase "Phase 3b" "Authenticated crawl"
+: > "$WORKDIR/results/katana.auth.txt"
+: > "$WORKDIR/results/katana.auth_only.txt"
+AUTH_HEADER="${AUTH_HEADER:-}"
+if [ -n "$AUTH_HEADER" ] && [[ "$AUTH_HEADER" != *:* ]]; then
+    warn "AUTH_HEADER must be 'Name: value' (e.g. 'Cookie: session=...') — skipping auth crawl."
+    AUTH_HEADER=""
+fi
+if [ -n "$AUTH_HEADER" ]; then
+    info "crawling logged-in (header: ${AUTH_HEADER%%:*})"
+    timeout 240 katana -list "$KATANA_INPUT" \
+        -jc -kf all -silent -fs fqdn -field-scope rdn -cos '^https?://' \
+        -c 40 -p 15 -rl "$(rate_for_host "$TARGET")" -timeout 8 \
+        "${TARGET_HDRS[@]}" "${BB_HEADER_ARGS[@]}" -H "$AUTH_HEADER" \
+        -o "$WORKDIR/results/katana.auth.raw.txt" || true
+    awk '{
+        u = $0
+        h = u; sub(/^https?:\/\//, "", h); sub(/[\/:?].*/, "", h)
+        print h "\t" u
+    }' "$WORKDIR/results/katana.auth.raw.txt" \
+        | while IFS=$'\t' read -r h u; do _in_scope "$h" && echo "$u"; done \
+        > "$WORKDIR/results/katana.auth.txt"
+    # endpoints seen ONLY when authenticated are the real prize
+    comm -23 \
+        <(sort -u "$WORKDIR/results/katana.auth.txt") \
+        <(sort -u "$WORKDIR/results/katana.txt" 2>/dev/null) \
+        > "$WORKDIR/results/katana.auth_only.txt" 2>/dev/null || true
+    info "auth crawl: $(wc -l < "$WORKDIR/results/katana.auth.txt") urls ($(wc -l < "$WORKDIR/results/katana.auth_only.txt") auth-only)"
+else
+    info "skipped — set AUTH_HEADER='Cookie: ...' (or 'Authorization: Bearer ...') to map the logged-in surface"
+fi
 
 # ---------------------------------------------------------------------
 # Phase 4 — JS pipeline
@@ -988,12 +1117,29 @@ phase "Phase 5" "Inventory"
     }'
 } | sort -u > "$WORKDIR/results/inventory.raw.tsv"
 
+# merge authenticated-crawl endpoints with a distinct source tag
+if [ -s "$WORKDIR/results/katana.auth.txt" ]; then
+    grep -vE '\.(css|png|jpe?g|gif|svg|ico|woff2?|ttf|eot|mp4|webp)(\?|$)' \
+        "$WORKDIR/results/katana.auth.txt" \
+    | awk -F'\t' -v OFS='\t' '{
+        u=$0
+        h=u; sub(/^https?:\/\//,"",h); sub(/\/.*/,"",h)
+        p=u; sub(/^https?:\/\/[^\/]+/,"",p); if(p=="") p="/"
+        print h, p, "GET", "", "katana-auth", "", "", ""
+    }' >> "$WORKDIR/results/inventory.raw.tsv"
+    sort -u "$WORKDIR/results/inventory.raw.tsv" -o "$WORKDIR/results/inventory.raw.tsv"
+    info "auth-crawl endpoints merged into inventory"
+fi
+
 INV_CAP="${INV_CAP:-3000}"
 HIGH_SIGNAL='(/api/|/v[0-9]+/|/admin|/internal|/management|/console|/dashboard|/auth|/login|/oauth|/token|/sso|/saml|/reset|/forgot|/verify|/graphql|/rpc|/upload|/execute|/eval|/import|/export|/report|/download|/webhook|/callback|/proxy|/fetch|[?&](id|user_?id|account_?id|order_?id|file_?id|doc_?id|item_?id|url|uri|redirect|callback|webhook|proxy|fetch|target|dest)=)'
 
 {
-    grep -E "$HIGH_SIGNAL" "$WORKDIR/results/inventory.raw.tsv" || true
-    grep -vE "$HIGH_SIGNAL" "$WORKDIR/results/inventory.raw.tsv" | shuf || true
+    # authenticated endpoints first (never drop them to the cap), then
+    # high-signal paths, then a random sample of the rest
+    awk -F'\t' '$5=="katana-auth"' "$WORKDIR/results/inventory.raw.tsv" || true
+    grep -E "$HIGH_SIGNAL" "$WORKDIR/results/inventory.raw.tsv" | awk -F'\t' '$5!="katana-auth"' || true
+    grep -vE "$HIGH_SIGNAL" "$WORKDIR/results/inventory.raw.tsv" | awk -F'\t' '$5!="katana-auth"' | shuf || true
 } | awk -F'\t' '!seen[$1 $2]++' | head -"$INV_CAP" \
     > "$WORKDIR/results/inventory.tsv"
 
@@ -1260,6 +1406,22 @@ cp "$WORKDIR/results/params.txt" "$WORKDIR/exports/params.txt"
 
 cp "$INV" "$WORKDIR/exports/inventory.tsv"
 
+# authz_endpoints.txt — object-bearing / stateful / authenticated endpoints,
+# ready to feed: depth/authz-matrix.py -e exports/authz_endpoints.txt
+{
+    awk -F'\t' -v hs="$HIGH_SIGNAL" '$5=="katana-auth" || ($1 $2) ~ hs {print "https://" $1 $2}' "$INV"
+} | sort -u > "$WORKDIR/exports/authz_endpoints.txt"
+info "authz endpoints: $(wc -l < "$WORKDIR/exports/authz_endpoints.txt") (feed to depth/authz-matrix.py)"
+
+# stack fingerprints (recon input for affordance mapping / manual triage)
+[ -s "$WORKDIR/results/fingerprints.tsv" ] && cp "$WORKDIR/results/fingerprints.tsv" "$WORKDIR/exports/fingerprints.tsv"
+
+# CIDR mode: non-web services for manual review
+[ -s "$WORKDIR/results/services_nonweb.txt" ] && cp "$WORKDIR/results/services_nonweb.txt" "$WORKDIR/exports/services_nonweb.txt"
+
+# authenticated-only surface (endpoints invisible to logged-out crawl)
+[ -s "$WORKDIR/results/katana.auth_only.txt" ] && cp "$WORKDIR/results/katana.auth_only.txt" "$WORKDIR/exports/auth_only_endpoints.txt"
+
 if [ -s "$WORKDIR/results/js_severity_ranked.tsv" ]; then
     cp "$WORKDIR/results/js_severity_ranked.tsv" \
        "$WORKDIR/exports/js_severity_ranked.tsv"
@@ -1325,6 +1487,11 @@ $C_PHASE============================================$C_RESET
   Live check:    $(wc -l < "$WORKDIR/results/url_status.tsv" 2>/dev/null || echo 0)
   Params:        $(wc -l < "$WORKDIR/results/params.txt" 2>/dev/null || echo 0)
   OSINT sources enabled: ${OSINT_SOURCES:-none}
+  Scope mode:    $SCOPE_MODE
+  Fingerprinted: $(wc -l < "$WORKDIR/results/fingerprints.tsv" 2>/dev/null || echo 0)
+  Non-web svc:   $(wc -l < "$WORKDIR/results/services_nonweb.txt" 2>/dev/null || echo 0)
+  Auth crawl:    $(wc -l < "$WORKDIR/results/katana.auth.txt" 2>/dev/null || echo 0) urls ($(wc -l < "$WORKDIR/results/katana.auth_only.txt" 2>/dev/null || echo 0) auth-only)
+  Authz targets: $(wc -l < "$WORKDIR/exports/authz_endpoints.txt" 2>/dev/null || echo 0)
 
   Severity artifacts:
     $WORKDIR/results/hosts_ranked.tsv           (score<TAB>host)
@@ -1352,8 +1519,13 @@ $C_PHASE============================================$C_RESET
     $WORKDIR/exports/admin.txt
     $WORKDIR/exports/auth.txt
     $WORKDIR/exports/high-value.txt
+    $WORKDIR/exports/authz_endpoints.txt   (feed to depth/authz-matrix.py -e)
+    $WORKDIR/exports/fingerprints.tsv      (url,status,tech,server,title)
+    $WORKDIR/exports/auth_only_endpoints.txt (endpoints only the logged-in crawl saw)
+    $WORKDIR/exports/services_nonweb.txt   (CIDR mode: non-HTTP open ports)
 
   Testing order:
+    0. authz_endpoints.txt + depth/authz-matrix.py (2 accounts) — IDOR/BOLA
     1. priority_test_targets.tsv          — unauth admin/internal, IDOR, upload
     2. severity_ranked.tsv (score >= 3)   — auth bypass, GraphQL, SSRF, exfil
     3. js_severity_high.tsv               — high-confidence JS leads (score >= 5)

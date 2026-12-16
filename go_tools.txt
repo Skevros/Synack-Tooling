@@ -1,8 +1,8 @@
 github.com/projectdiscovery/subfinder/v2/cmd/subfinder@latest
 github.com/projectdiscovery/httpx/cmd/httpx@latest
+github.com/projectdiscovery/naabu/v2/cmd/naabu@latest
 github.com/projectdiscovery/katana/cmd/katana@latest
 github.com/projectdiscovery/dnsx/cmd/dnsx@latest
-github.com/ffuf/ffuf/v2@latestt
 github.com/ffuf/ffuf/v2@latest
 github.com/owasp-amass/amass/v4/...@master
 github.com/OJ/gobuster/v3@latest
