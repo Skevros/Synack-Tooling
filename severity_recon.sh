@@ -146,12 +146,18 @@ _osint_use()       { [ -n "${OSINT_OK[$1]:-}" ]; }
 #   * amass passive hits many non-allowlisted sources     -> disabled
 #   * gau restricted to allowlisted providers (wayback,otx)
 #   * subfinder keyless sources mostly unreachable         -> warn
-#   * LaunchPoint egress preflight via ifconfig.co (allowlisted)
 #   * OOB collaborator host must be on the allowlist        -> fail closed
 #
+# This profile is the VDI *network shaping*. The egress check is OPT-IN via
+# LP_EGRESS and is only for the other model — running your own tools over the
+# LaunchPoint VPN, where a tunnel drop/leak matters. Inside a real VDI, leave
+# LP_EGRESS unset: egress is already forced through one exit, so the exit IP
+# is only recorded, never enforced.
+#
 # Toggle:   ./severity_recon.sh TARGET --profile vdi
-# Env knobs: LP_EGRESS=<ip-substring>   (fail closed if egress != this)
-#            ALLOW_UNVERIFIED_EGRESS=1  (continue if ifconfig.* unreachable)
+# Env knobs: LP_EGRESS=<ip-substring>   (VPN model only: verify the LaunchPoint
+#            exit and fail closed on a leak/drop. Unset = no enforcement,
+#            which is correct inside the VDI.)
 #            VDI_ALLOWLIST_FILE=<path>  (default: alongside this script)
 # ---------------------------------------------------------------------
 VDI=0
@@ -183,24 +189,32 @@ vdi_egress_preflight() {
     local ip
     ip=$(curl -s --connect-timeout 6 --max-time 10 https://ifconfig.co 2>/dev/null | tr -d '[:space:]')
     [ -z "$ip" ] && ip=$(curl -s --connect-timeout 6 --max-time 10 https://ifconfig.io 2>/dev/null | tr -d '[:space:]')
-    if [ -z "$ip" ]; then
-        warn "egress preflight: could not reach ifconfig.co/ifconfig.io — are you on the LaunchPoint tunnel?"
-        if [ "${ALLOW_UNVERIFIED_EGRESS:-0}" != "1" ]; then
-            echo "[!] VDI profile: refusing to run without a verified egress IP (set ALLOW_UNVERIFIED_EGRESS=1 to override)." >&2
-            exit 1
+
+    # LP_EGRESS is the gate. Inside a real VDI, egress is platform-forced
+    # through one exit that cannot change, so the check is redundant: unset
+    # LP_EGRESS and we only RECORD the exit IP (handy for your report), never
+    # abort. Set LP_EGRESS only when running your own tools over the
+    # LaunchPoint *VPN*, where a drop/leak can silently send traffic from your
+    # real IP — then we fail closed.
+    if [ -z "${LP_EGRESS:-}" ]; then
+        if [ -n "$ip" ]; then
+            info "egress IP (via ifconfig.co): $ip  (no LP_EGRESS set — recording only, not enforced)"
+        else
+            info "egress IP check skipped (ifconfig.* not reachable) — expected inside the VDI"
         fi
         return 0
     fi
-    info "egress IP (via ifconfig.co): $ip"
-    if [ -n "${LP_EGRESS:-}" ]; then
-        if [[ "$ip" == *"$LP_EGRESS"* ]]; then
-            ok "egress matches LP_EGRESS=$LP_EGRESS"
-        else
-            echo "[!] VDI profile: egress IP $ip does not match LP_EGRESS=$LP_EGRESS — aborting (not on LaunchPoint?)." >&2
-            exit 1
-        fi
+
+    # VPN model: enforce.
+    if [ -z "$ip" ]; then
+        echo "[!] VDI profile: LP_EGRESS set but ifconfig.co/ifconfig.io unreachable — not on the LaunchPoint tunnel? Aborting." >&2
+        exit 1
+    fi
+    if [[ "$ip" == *"$LP_EGRESS"* ]]; then
+        ok "egress IP $ip matches LP_EGRESS=$LP_EGRESS"
     else
-        warn "LP_EGRESS not set — printing egress IP only. Set LP_EGRESS=<ip-substring> to fail closed on a wrong tunnel."
+        echo "[!] VDI profile: egress IP $ip does not match LP_EGRESS=$LP_EGRESS — aborting (tunnel leak/drop?)." >&2
+        exit 1
     fi
 }
 
