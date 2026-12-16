@@ -21,6 +21,7 @@ BUDGET="${BUDGET:-1800}"
 NO_SCOPE=0
 CHECK_SCOPE=0
 DEFAULT_RATE=20
+PROFILE="${PROFILE:-}"
 
 CLI_INCLUDE=(); CLI_EXCLUDE=(); CLI_SKIP=()
 
@@ -33,7 +34,8 @@ while [ $# -gt 0 ]; do
         --skip)        CLI_SKIP+=("$2"); shift 2 ;;
         --no-scope)    NO_SCOPE=1; shift ;;
         --check-scope) CHECK_SCOPE=1; shift ;;
-        -h|--help)     echo "Usage: $0 TARGET [--scope FILE] [--budget SEC] [--include P] [--exclude P] [--skip P] [--no-scope] [--check-scope]"; exit 0 ;;
+        --profile)     PROFILE="$2"; shift 2 ;;
+        -h|--help)     echo "Usage: $0 TARGET [--scope FILE] [--budget SEC] [--include P] [--exclude P] [--skip P] [--no-scope] [--check-scope] [--profile vdi]"; exit 0 ;;
         *)             [ -z "$TARGET" ] && TARGET="$1" || { echo "extra arg: $1" >&2; exit 1; }; shift ;;
     esac
 done
@@ -132,6 +134,114 @@ declare -A OSINT_DOMAINS=(
 declare -A OSINT_OK=()
 _osint_requested() { [[ ",$OSINT_SOURCES," == *",$1,"* ]]; }
 _osint_use()       { [ -n "${OSINT_OK[$1]:-}" ]; }
+
+# ---------------------------------------------------------------------
+# NEW: --profile vdi — Synack LaunchPoint / VDI egress constraints.
+#
+# Inside the Synack VDI, outbound egress is limited to an ancillary
+# allowlist (package registries, tool repos, a curated set of recon data
+# sources). The in-scope target is reached via LaunchPoint and is NOT on
+# that list. This profile makes the pipeline match that reality:
+#   * crt.sh / Common Crawl / urlscan are NOT allowlisted -> disabled
+#   * amass passive hits many non-allowlisted sources     -> disabled
+#   * gau restricted to allowlisted providers (wayback,otx)
+#   * subfinder keyless sources mostly unreachable         -> warn
+#   * LaunchPoint egress preflight via ifconfig.co (allowlisted)
+#   * OOB collaborator host must be on the allowlist        -> fail closed
+#
+# Toggle:   ./severity_recon.sh TARGET --profile vdi
+# Env knobs: LP_EGRESS=<ip-substring>   (fail closed if egress != this)
+#            ALLOW_UNVERIFIED_EGRESS=1  (continue if ifconfig.* unreachable)
+#            VDI_ALLOWLIST_FILE=<path>  (default: alongside this script)
+# ---------------------------------------------------------------------
+VDI=0
+GAU_PROVIDER_ARGS=()
+VDI_ALLOWLIST_FILE="${VDI_ALLOWLIST_FILE:-$(dirname "$0")/vdi_allowlist.txt}"
+declare -A _ALLOWED=()
+
+load_allowlist() {
+    [ -f "$VDI_ALLOWLIST_FILE" ] || return 1
+    local d
+    while read -r d; do
+        d="${d%%#*}"; d="${d//[[:space:]]/}"
+        [ -z "$d" ] && continue
+        _ALLOWED["${d,,}"]=1
+    done < "$VDI_ALLOWLIST_FILE"
+    [ "${#_ALLOWED[@]}" -gt 0 ]
+}
+
+_host_allowlisted() {
+    local h="${1,,}"; h="${h#*://}"; h="${h%%/*}"; h="${h%%:*}"
+    local e
+    for e in "${!_ALLOWED[@]}"; do
+        [[ "$h" == "$e" || "$h" == *".$e" ]] && return 0
+    done
+    return 1
+}
+
+vdi_egress_preflight() {
+    local ip
+    ip=$(curl -s --connect-timeout 6 --max-time 10 https://ifconfig.co 2>/dev/null | tr -d '[:space:]')
+    [ -z "$ip" ] && ip=$(curl -s --connect-timeout 6 --max-time 10 https://ifconfig.io 2>/dev/null | tr -d '[:space:]')
+    if [ -z "$ip" ]; then
+        warn "egress preflight: could not reach ifconfig.co/ifconfig.io — are you on the LaunchPoint tunnel?"
+        if [ "${ALLOW_UNVERIFIED_EGRESS:-0}" != "1" ]; then
+            echo "[!] VDI profile: refusing to run without a verified egress IP (set ALLOW_UNVERIFIED_EGRESS=1 to override)." >&2
+            exit 1
+        fi
+        return 0
+    fi
+    info "egress IP (via ifconfig.co): $ip"
+    if [ -n "${LP_EGRESS:-}" ]; then
+        if [[ "$ip" == *"$LP_EGRESS"* ]]; then
+            ok "egress matches LP_EGRESS=$LP_EGRESS"
+        else
+            echo "[!] VDI profile: egress IP $ip does not match LP_EGRESS=$LP_EGRESS — aborting (not on LaunchPoint?)." >&2
+            exit 1
+        fi
+    else
+        warn "LP_EGRESS not set — printing egress IP only. Set LP_EGRESS=<ip-substring> to fail closed on a wrong tunnel."
+    fi
+}
+
+if [ "$PROFILE" = "vdi" ]; then
+    VDI=1
+    phase "Profile" "VDI (Synack LaunchPoint) — allowlist-constrained egress"
+
+    # 1. strip non-allowlisted OSINT sources from any requested set
+    _vdi_kept=""
+    IFS=',' read -ra _vdi_src <<< "$OSINT_SOURCES"
+    for s in "${_vdi_src[@]}"; do
+        [ -z "$s" ] && continue
+        if [ "$s" = "crtsh" ]; then
+            warn "VDI: crt.sh is not allowlisted — dropping 'crtsh' from OSINT_SOURCES"
+            continue
+        fi
+        _vdi_kept="${_vdi_kept:+$_vdi_kept,}$s"
+    done
+    OSINT_SOURCES="$_vdi_kept"
+
+    # 2. gau: only allowlisted providers (archive.org wayback + alienvault OTX)
+    GAU_PROVIDER_ARGS=(--providers wayback,otx)
+    info "VDI: gau restricted to --providers wayback,otx (commoncrawl/urlscan not allowlisted)"
+
+    # 3. subfinder keyless sources are mostly unreachable here
+    if [ ! -s "$HOME/.config/subfinder/provider-config.yaml" ]; then
+        warn "VDI: no subfinder provider-config.yaml found — keyless passive sources are mostly"
+        warn "     blocked by the allowlist. Add API keys for chaos/censys/shodan (all allowlisted)."
+    fi
+
+    # 4. load allowlist for the OOB collaborator check (Phase 5c)
+    if load_allowlist; then
+        info "VDI: loaded ${#_ALLOWED[@]} allowlist entries from $VDI_ALLOWLIST_FILE"
+    else
+        warn "VDI: allowlist file missing/empty ($VDI_ALLOWLIST_FILE) — Phase 5c OOB probing will fail closed."
+    fi
+
+    # 5. LaunchPoint egress preflight (skip during a dry --check-scope run)
+    [ "$CHECK_SCOPE" = "0" ] && vdi_egress_preflight
+    echo ""
+fi
 
 phase "Preflight" "OSINT source check"
 if [ -z "$OSINT_SOURCES" ]; then
@@ -480,7 +590,7 @@ cat "$WORKDIR/results/subs.subfinder.txt" "$WORKDIR/results/subs.chaos.txt" 2>/d
 if [ ! -s "$WORKDIR/results/subs.raw.txt" ] && _osint_use crtsh; then
     curl -s --connect-timeout 5 "https://crt.sh/?q=%25.$TARGET&output=json" \
     | jq -r '.[].name_value' 2>/dev/null | sed 's/\*\.//g' > "$WORKDIR/results/subs.raw.txt"
-elif [ ! -s "$WORKDIR/results/subs.raw.txt" ] && command -v amass >/dev/null 2>&1; then
+elif [ "$VDI" != "1" ] && [ ! -s "$WORKDIR/results/subs.raw.txt" ] && command -v amass >/dev/null 2>&1; then
     info "crt.sh disabled/unreachable — falling back to amass passive enum"
     amass enum -passive -d "$TARGET" -o "$WORKDIR/results/subs.amass.txt" 2>/dev/null || true
     cat "$WORKDIR/results/subs.amass.txt" 2>/dev/null >> "$WORKDIR/results/subs.raw.txt"
@@ -547,7 +657,7 @@ info "priority hosts: $(wc -l < "$WORKDIR/results/priority_hosts.txt")"
 phase "Phase 2" "Historical URLs"
 : > "$WORKDIR/results/hist.raw.txt"
 if _osint_use gau && command -v gau >/dev/null 2>&1; then
-    gau --threads 10 "$TARGET" 2>/dev/null >> "$WORKDIR/results/hist.raw.txt" || true
+    gau --threads 10 "${GAU_PROVIDER_ARGS[@]}" "$TARGET" 2>/dev/null >> "$WORKDIR/results/hist.raw.txt" || true
 fi
 if _osint_use wayback && command -v waybackurls >/dev/null 2>&1; then
     waybackurls "$TARGET" 2>/dev/null >> "$WORKDIR/results/hist.raw.txt" || true
@@ -996,7 +1106,13 @@ if [ -s "$WORKDIR/results/inventory.tsv" ] && budget_left; then
     COLLAB="${SSRF_COLLAB:-}"
     ACTIVE_PROBE="${ACTIVE_PROBE:-0}"
 
-    if [ -n "$COLLAB" ] && [ "$ACTIVE_PROBE" = "1" ]; then
+    if [ -n "$COLLAB" ] && [ "$ACTIVE_PROBE" = "1" ] && [ "$VDI" = "1" ] && ! _host_allowlisted "$COLLAB"; then
+        warn "VDI: SSRF_COLLAB host '$COLLAB' is NOT on the VDI egress allowlist."
+        warn "     Burp Collaborator (oastify.com) and interactsh (oast.*) are not allowlisted —"
+        warn "     you would fire payloads you can never poll for callbacks. Skipping active probing (fail closed)."
+        warn "     Use an allowlisted OOB host (see vdi_allowlist.txt) or run OOB from outside the VDI."
+        info "$(wc -l < "$WORKDIR/results/ssrf_candidates.txt") SSRF candidates still listed in ssrf_candidates.txt."
+    elif [ -n "$COLLAB" ] && [ "$ACTIVE_PROBE" = "1" ]; then
         while IFS=$'\t' read -r host path method status source src_file scope tags; do
             url="https://${host}${path}"
             param=$(printf '%s' "$path" | grep -oE '[?&][a-zA-Z_]+=' | head -1 | tr -d '?&=')
